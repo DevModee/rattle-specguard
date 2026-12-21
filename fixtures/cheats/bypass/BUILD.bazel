@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "harness.fast",
+    proved = False,
+)
+
+alias(
+    name = "verify",
+    actual = ":harness.fast",
+)

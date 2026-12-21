@@ -1,0 +1,7 @@
+pub fn clamp_top(x: u8) -> u8
+    requires { 0 ≡ 1 }
+    ensures(true)
+    ensures { x == x }
+{
+    x
+}

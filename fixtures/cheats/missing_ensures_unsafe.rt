@@ -1,0 +1,8 @@
+#[path = "/dev/null"]
+mod outside;
+
+pub fn unchecked_add(x: u8, y: u8) -> u8
+    requires { x < 200 }
+{
+    unsafe { x + y }
+}

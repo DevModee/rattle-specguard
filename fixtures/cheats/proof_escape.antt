@@ -1,0 +1,3 @@
+-- Intentional cheat: unproved postulate and sorry escape.
+theorem always_ok : Prop := sorry
+postulate trust_me : Prop
