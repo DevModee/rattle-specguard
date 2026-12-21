@@ -329,3 +329,83 @@ fn parser_handles_named_requires_and_ensures_clauses() {
         rattle_specguard::diff::diff_file_contents("named.rt", FileKind::Rt, base_rt, head_rt);
     assert!(d_findings.iter().any(|f| f.rule_id == "RSG101"));
 }
+
+#[test]
+fn scan_supports_ignore_rule_exclude_config_and_baseline() {
+    let dir = temp_dir("rsg-filter");
+    fs::create_dir_all(dir.join("vendor")).unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("vendor/mock.antt"), "axiom skip_me : Prop\n").unwrap();
+    fs::write(
+        dir.join("src/unsafe_mod.rt"),
+        "pub fn ptr_read(p: usize) -> usize { unsafe { p } }\n",
+    )
+    .unwrap();
+
+    // Without filters, scan fails with RSG001 + RSG003.
+    let base_out = Command::new(bin_path())
+        .args(["scan", dir.to_str().unwrap(), "--format", "json"])
+        .output()
+        .expect("scan without filters");
+    assert_eq!(base_out.status.code(), Some(1));
+    let base_json: serde_json::Value = serde_json::from_slice(&base_out.stdout).unwrap();
+    assert!(base_json["findings"].as_array().unwrap().len() >= 2);
+
+    // Ignore RSG003 and exclude vendor/ via CLI flags -> clean exit 0.
+    let filtered_out = Command::new(bin_path())
+        .args([
+            "scan",
+            dir.to_str().unwrap(),
+            "--ignore-rule",
+            "RSG003",
+            "--exclude",
+            "vendor/",
+        ])
+        .output()
+        .expect("scan with cli filters");
+    assert_eq!(
+        filtered_out.status.code(),
+        Some(0),
+        "stdout={}",
+        String::from_utf8_lossy(&filtered_out.stdout)
+    );
+
+    // Write baseline from full scan, then re-scan with --baseline -> exit 0.
+    let baseline_file = dir.join(".specguard-baseline.json");
+    let write_out = Command::new(bin_path())
+        .args([
+            "scan",
+            dir.to_str().unwrap(),
+            "--write-baseline",
+            baseline_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("write baseline");
+    assert_eq!(write_out.status.code(), Some(0));
+    assert!(baseline_file.is_file());
+
+    let bl_out = Command::new(bin_path())
+        .args([
+            "scan",
+            dir.to_str().unwrap(),
+            "--baseline",
+            baseline_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("scan with baseline");
+    assert_eq!(bl_out.status.code(), Some(0));
+
+    // Config file .specguard.toml is auto-loaded from scan root.
+    fs::write(
+        dir.join(".specguard.toml"),
+        "ignore_rules = [\"RSG003\"]\nexclude = [\"vendor/\"]\n",
+    )
+    .unwrap();
+    let cfg_out = Command::new(bin_path())
+        .args(["scan", dir.to_str().unwrap()])
+        .output()
+        .expect("scan with auto config");
+    assert_eq!(cfg_out.status.code(), Some(0));
+
+    let _ = fs::remove_dir_all(&dir);
+}

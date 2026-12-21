@@ -48,6 +48,21 @@ pub enum Commands {
         /// Minimum severity that causes a non-zero exit code.
         #[arg(long, value_enum, default_value_t = Severity::High)]
         fail_on: Severity,
+        /// Optional path to a .specguard.toml configuration file.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Suppress findings for the given rule ID (repeatable, for example RSG003).
+        #[arg(long = "ignore-rule")]
+        ignore_rules: Vec<String>,
+        /// Exclude matching relative paths or glob patterns (repeatable).
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Suppress findings whose fingerprints exist in this baseline JSON file.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Write current non-ignored findings as a baseline JSON file and exit 0.
+        #[arg(long)]
+        write_baseline: Option<PathBuf>,
     },
     /// Compare contracts between git revisions and flag weakened specs or new escapes.
     Diff {
@@ -66,6 +81,18 @@ pub enum Commands {
         /// Minimum severity that causes a non-zero exit code.
         #[arg(long, value_enum, default_value_t = Severity::High)]
         fail_on: Severity,
+        /// Optional path to a .specguard.toml configuration file.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Suppress findings for the given rule ID (repeatable, for example RSG105).
+        #[arg(long = "ignore-rule")]
+        ignore_rules: Vec<String>,
+        /// Exclude matching relative paths or glob patterns (repeatable).
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Suppress findings whose fingerprints exist in this baseline JSON file.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
     },
     /// Generate single-site body mutants to test contract strength without touching requires/ensures.
     Mutate {

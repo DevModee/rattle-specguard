@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod diff;
+pub mod filter;
 pub mod model;
 pub mod mutate;
 pub mod parser;
@@ -7,6 +8,7 @@ pub mod report;
 pub mod scanner;
 
 use cli::{Cli, Commands, DiffFormat, MutateFormat, ScanFormat};
+use filter::FilterOptions;
 
 pub fn run(cli: Cli) -> Result<i32, String> {
     match cli.command {
@@ -14,8 +16,43 @@ pub fn run(cli: Cli) -> Result<i32, String> {
             path,
             format,
             fail_on,
+            config,
+            ignore_rules,
+            exclude,
+            baseline,
+            write_baseline,
         } => {
-            let report = scanner::scan_path(&path, fail_on)?;
+            let base_dir = if path.is_dir() {
+                path.as_path()
+            } else {
+                path.parent().unwrap_or_else(|| std::path::Path::new("."))
+            };
+            let opts = FilterOptions::from_inputs(
+                base_dir,
+                config.as_deref(),
+                &ignore_rules,
+                &exclude,
+                if write_baseline.is_some() {
+                    None
+                } else {
+                    baseline.as_deref()
+                },
+            )?;
+            let mut report = scanner::scan_path(&path, fail_on)?;
+            if let Some(target) = write_baseline {
+                let to_write = opts.apply_without_baseline(report.findings);
+                let count = filter::write_baseline(&target, &to_write)?;
+                println!(
+                    "Wrote {count} baseline fingerprint(s) to {}",
+                    target.display()
+                );
+                return Ok(0);
+            }
+            if opts.is_active() {
+                let (kept, _suppressed) = opts.apply(report.findings);
+                report.findings = kept;
+                report.failed = report.findings.iter().any(|f| f.severity >= fail_on);
+            }
             let output = match format {
                 ScanFormat::Text => report::format_findings_text(
                     &report.findings,
@@ -36,8 +73,24 @@ pub fn run(cli: Cli) -> Result<i32, String> {
             repo,
             format,
             fail_on,
+            config,
+            ignore_rules,
+            exclude,
+            baseline,
         } => {
-            let report = diff::diff_repo(&repo, &base, head.as_deref(), fail_on)?;
+            let opts = FilterOptions::from_inputs(
+                &repo,
+                config.as_deref(),
+                &ignore_rules,
+                &exclude,
+                baseline.as_deref(),
+            )?;
+            let mut report = diff::diff_repo(&repo, &base, head.as_deref(), fail_on)?;
+            if opts.is_active() {
+                let (kept, _suppressed) = opts.apply(report.findings);
+                report.findings = kept;
+                report.failed = report.findings.iter().any(|f| f.severity >= fail_on);
+            }
             let output = match format {
                 DiffFormat::Text => report::format_findings_text(
                     &report.findings,
