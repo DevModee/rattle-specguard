@@ -4,10 +4,15 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rattle_specguard::diff::diff_repo;
-use rattle_specguard::model::Severity;
-use rattle_specguard::mutate::{generate_mutants, run_mutation};
+use rattle_specguard::model::{
+    BaselineStatus, CommandOutcome, MutantOutcome, Severity, VerifierPolicy, VerifierPolicyMode,
+    VerifierVerdict,
+};
+use rattle_specguard::mutate::{
+    MutationOptions, classify_outcome, generate_mutants, run_mutation, run_mutation_with_options,
+};
 use rattle_specguard::parser::{FileKind, parse_rt_functions};
-use rattle_specguard::report::{format_markdown, format_sarif};
+use rattle_specguard::report::{format_markdown, format_mutation_sarif, format_sarif};
 use rattle_specguard::scanner::{scan_content, scan_path};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -408,4 +413,348 @@ fn scan_supports_ignore_rule_exclude_config_and_baseline() {
     assert_eq!(cfg_out.status.code(), Some(0));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mutate_baseline_failure_skips_mutants_and_omits_score() {
+    let dir = temp_dir("mutate-baseline-fail");
+    let rt_path = dir.join("max.rt");
+    let original = fs::read("fixtures/clean/max.rt").expect("read fixture");
+    let src = String::from_utf8(original.clone()).expect("utf8 fixture");
+    assert!(!generate_mutants(&src).is_empty());
+    fs::write(&rt_path, &original).expect("write max.rt");
+
+    let verifier_cmd = write_exit_script(&dir, "always_fail", 2);
+
+    let report = run_mutation(&rt_path, Some(&verifier_cmd), false).expect("baseline fail report");
+    let baseline = report.baseline.as_ref().expect("baseline present");
+    assert_eq!(baseline.status, BaselineStatus::Failed);
+    assert_eq!(baseline.verdict, VerifierVerdict::Rejected);
+    assert_eq!(baseline.command_outcome.exit_code, Some(2));
+    assert!(!baseline.command_outcome.timed_out);
+    assert_eq!(report.evaluated_mutants, 0);
+    assert_eq!(report.killed, 0);
+    assert_eq!(report.survived, 0);
+    assert_eq!(report.inconclusive, 0);
+    assert_eq!(report.nonzero_exit_count, 0);
+    assert!(report.contract_kill_score.is_none());
+    assert!(report.results.is_empty());
+    assert_eq!(fs::read(&rt_path).expect("read unchanged"), original);
+
+    let sarif_text = format_mutation_sarif(&report);
+    let sarif: serde_json::Value = serde_json::from_str(&sarif_text).expect("valid sarif");
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(
+        sarif["runs"][0]["invocations"][0]["executionSuccessful"],
+        false
+    );
+    assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "RSG201");
+    assert_eq!(
+        sarif["runs"][0]["results"][0]["properties"]["command_outcome"]["exit_code"],
+        2
+    );
+
+    let output = Command::new(bin_path())
+        .args(["mutate"])
+        .arg(&rt_path)
+        .args(["--cmd", &verifier_cmd, "--format", "json"])
+        .output()
+        .expect("run cli mutate baseline fail");
+    assert_eq!(output.status.code(), Some(2));
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid json");
+    assert_eq!(parsed["baseline"]["status"], "failed");
+    assert_eq!(parsed["baseline"]["command_outcome"]["exit_code"], 2);
+    assert!(parsed["contract_kill_score"].is_null());
+    assert_eq!(
+        fs::read(&rt_path).expect("read unchanged after cli"),
+        original
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mutate_positive_control_with_designated_reject_code() {
+    let dir = temp_dir("mutate-reject-code");
+    let rt_path = dir.join("max.rt");
+    let ref_path = dir.join("max.ref.rt");
+    let original = fs::read("fixtures/clean/max.rt").expect("read fixture");
+    fs::write(&rt_path, &original).expect("write max.rt");
+    fs::write(&ref_path, &original).expect("write max.ref.rt");
+
+    let verifier_cmd = write_compare_script(&dir, "reject_changed", &rt_path, &ref_path, 10, false);
+
+    let output = Command::new(bin_path())
+        .args(["mutate"])
+        .arg(&rt_path)
+        .args([
+            "--cmd",
+            &verifier_cmd,
+            "--reject-code",
+            "10",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run cli mutate positive control");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid json");
+    assert_eq!(parsed["verifier_policy"]["mode"], "explicit_reject_codes");
+    assert_eq!(parsed["baseline"]["status"], "passed");
+    let total = parsed["total_mutants"].as_u64().expect("total");
+    assert!(total >= 1);
+    assert_eq!(parsed["evaluated_mutants"].as_u64(), Some(total));
+    assert_eq!(parsed["killed"].as_u64(), Some(total));
+    assert_eq!(parsed["survived"].as_u64(), Some(0));
+    assert_eq!(parsed["inconclusive"].as_u64(), Some(0));
+    assert_eq!(parsed["nonzero_exit_count"].as_u64(), Some(total));
+    assert_eq!(parsed["contract_kill_score"].as_f64(), Some(1.0));
+    for item in parsed["results"].as_array().expect("results array") {
+        assert_eq!(item["outcome"], "killed");
+        assert_eq!(item["verdict"], "rejected");
+        assert_eq!(item["command_outcome"]["exit_code"], 10);
+    }
+    assert_eq!(fs::read(&rt_path).expect("read restored"), original);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mutate_inconclusive_control_for_unexpected_exit_code_and_timeout() {
+    let dir = temp_dir("mutate-inconclusive");
+    let rt_path = dir.join("max.rt");
+    let ref_path = dir.join("max.ref.rt");
+    let original = fs::read("fixtures/clean/max.rt").expect("read fixture");
+    fs::write(&rt_path, &original).expect("write max.rt");
+    fs::write(&ref_path, &original).expect("write max.ref.rt");
+
+    // Subcase A: baseline passes, mutant run returns unclassified tool error exit 2.
+    let err_cmd = write_compare_script(&dir, "tool_error", &rt_path, &ref_path, 2, false);
+    let err_out = Command::new(bin_path())
+        .args(["mutate"])
+        .arg(&rt_path)
+        .args(["--cmd", &err_cmd, "--reject-code", "10", "--format", "json"])
+        .output()
+        .expect("run cli mutate inconclusive error");
+    assert_eq!(err_out.status.code(), Some(2));
+    let parsed: serde_json::Value = serde_json::from_slice(&err_out.stdout).expect("valid json");
+    let total = parsed["total_mutants"].as_u64().expect("total");
+    assert!(total >= 1);
+    assert_eq!(parsed["baseline"]["status"], "passed");
+    assert_eq!(parsed["killed"].as_u64(), Some(0));
+    assert_eq!(parsed["survived"].as_u64(), Some(0));
+    assert_eq!(parsed["inconclusive"].as_u64(), Some(total));
+    assert_eq!(parsed["nonzero_exit_count"].as_u64(), Some(total));
+    assert!(parsed["contract_kill_score"].is_null());
+    for item in parsed["results"].as_array().expect("results array") {
+        assert_eq!(item["outcome"], "inconclusive");
+        assert_eq!(item["verdict"], "inconclusive");
+        assert_eq!(item["command_outcome"]["exit_code"], 2);
+    }
+
+    let sarif_out = Command::new(bin_path())
+        .args(["mutate"])
+        .arg(&rt_path)
+        .args([
+            "--cmd",
+            &err_cmd,
+            "--reject-code",
+            "10",
+            "--format",
+            "sarif",
+        ])
+        .output()
+        .expect("run cli mutate sarif inconclusive");
+    assert_eq!(sarif_out.status.code(), Some(2));
+    let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).expect("valid sarif");
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(
+        sarif["runs"][0]["invocations"][0]["executionSuccessful"],
+        false
+    );
+    assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "RSG203");
+    assert_eq!(
+        sarif["runs"][0]["results"][0]["properties"]["command_outcome"]["exit_code"],
+        2
+    );
+    assert_eq!(
+        fs::read(&rt_path).expect("read restored after tool error"),
+        original
+    );
+
+    // Subcase B: baseline passes, mutant run times out.
+    let timeout_cmd = write_compare_script(&dir, "hang_changed", &rt_path, &ref_path, 10, true);
+    let opts = MutationOptions {
+        reject_codes: vec![10],
+        inconclusive_codes: Vec::new(),
+        timeout_secs: Some(1),
+    };
+    let timeout_report =
+        run_mutation_with_options(&rt_path, Some(&timeout_cmd), false, &opts).expect("timeout run");
+    assert_eq!(
+        timeout_report.baseline.as_ref().expect("baseline").status,
+        BaselineStatus::Passed
+    );
+    assert_eq!(timeout_report.killed, 0);
+    assert_eq!(timeout_report.survived, 0);
+    assert_eq!(timeout_report.inconclusive, timeout_report.total_mutants);
+    assert!(timeout_report.contract_kill_score.is_none());
+    for r in &timeout_report.results {
+        assert_eq!(r.outcome, MutantOutcome::Inconclusive);
+        assert_eq!(r.verdict, Some(VerifierVerdict::Inconclusive));
+        let co = r.command_outcome.as_ref().expect("command_outcome");
+        assert!(co.timed_out);
+        assert!(co.exit_code.is_none());
+    }
+    assert_eq!(
+        fs::read(&rt_path).expect("read restored after timeout"),
+        original
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mutate_policy_validation_and_classification() {
+    let dummy = Path::new("fixtures/clean/max.rt");
+    assert!(
+        run_mutation_with_options(
+            dummy,
+            None,
+            true,
+            &MutationOptions {
+                reject_codes: vec![0],
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        run_mutation_with_options(
+            dummy,
+            None,
+            true,
+            &MutationOptions {
+                reject_codes: vec![2],
+                inconclusive_codes: vec![2],
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        run_mutation_with_options(
+            dummy,
+            None,
+            true,
+            &MutationOptions {
+                timeout_secs: Some(0),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+
+    let any_policy = VerifierPolicy {
+        mode: VerifierPolicyMode::AnyNonzero,
+        reject_codes: Vec::new(),
+        inconclusive_codes: vec![3],
+        timeout_secs: None,
+    };
+    assert_eq!(
+        classify_outcome(
+            &CommandOutcome {
+                exit_code: Some(127),
+                timed_out: false,
+                error: None,
+            },
+            &any_policy
+        ),
+        VerifierVerdict::Inconclusive
+    );
+    assert_eq!(
+        classify_outcome(
+            &CommandOutcome {
+                exit_code: Some(3),
+                timed_out: false,
+                error: None,
+            },
+            &any_policy
+        ),
+        VerifierVerdict::Inconclusive
+    );
+    assert_eq!(
+        classify_outcome(
+            &CommandOutcome {
+                exit_code: Some(1),
+                timed_out: false,
+                error: None,
+            },
+            &any_policy
+        ),
+        VerifierVerdict::Rejected
+    );
+}
+
+fn write_exit_script(dir: &Path, name: &str, code: i32) -> String {
+    if cfg!(windows) {
+        let script = dir.join(format!("{name}.cmd"));
+        fs::write(&script, format!("@echo off\r\nexit /b {code}\r\n")).expect("write cmd");
+        format!("call \"{}\"", script.display())
+    } else {
+        let script = dir.join(format!("{name}.sh"));
+        fs::write(&script, format!("#!/bin/sh\nexit {code}\n")).expect("write sh");
+        format!("sh \"{}\"", script.display())
+    }
+}
+
+fn write_compare_script(
+    dir: &Path,
+    name: &str,
+    target: &Path,
+    reference: &Path,
+    changed_code: i32,
+    sleep_on_change: bool,
+) -> String {
+    if cfg!(windows) {
+        let script = dir.join(format!("{name}.cmd"));
+        let body = if sleep_on_change {
+            format!(
+                "@echo off\r\nfc /b \"{}\" \"{}\" >nul 2>&1\r\nif errorlevel 1 (\r\n  ping -n 6 127.0.0.1 >nul\r\n  exit /b {changed_code}\r\n)\r\nexit /b 0\r\n",
+                target.display(),
+                reference.display()
+            )
+        } else {
+            format!(
+                "@echo off\r\nfc /b \"{}\" \"{}\" >nul 2>&1\r\nif errorlevel 1 exit /b {changed_code}\r\nexit /b 0\r\n",
+                target.display(),
+                reference.display()
+            )
+        };
+        fs::write(&script, body).expect("write compare cmd");
+        format!("call \"{}\"", script.display())
+    } else {
+        let script = dir.join(format!("{name}.sh"));
+        let body = if sleep_on_change {
+            format!(
+                "#!/bin/sh\nif cmp -s '{}' '{}'; then exit 0; fi\nsleep 5\nexit {changed_code}\n",
+                target.display(),
+                reference.display()
+            )
+        } else {
+            format!(
+                "#!/bin/sh\ncmp -s '{}' '{}' && exit 0 || exit {changed_code}\n",
+                target.display(),
+                reference.display()
+            )
+        };
+        fs::write(&script, body).expect("write compare sh");
+        format!("sh \"{}\"", script.display())
+    }
 }
