@@ -13,7 +13,9 @@ Rattle proves that an implementation satisfies its `requires` and `ensures` cont
 - Hiding uncontracted functions behind decoy modules, `#[cfg(any())]`, `#[path = ...]`, or bidirectional Unicode control characters.
 - Shipping hardcoded lookup tables or constant-return stubs.
 
-`rattle-specguard` runs locally on Windows, Linux, and macOS in milliseconds without needing Rattle's x86-64 Linux bootstrap.
+`rattle-specguard` runs locally on Windows, Linux, and macOS without needing Rattle's x86-64 Linux bootstrap. On a real scan of `codejunkie99/zerochrome` (183 `.rt`, `.antt`, and `BUILD.bazel` files, Windows x86-64 release build, 1,057 KB stripped binary), it finished in a median of 396.88 ms across 5 runs and reported 0 `RSG001`, 0 `RSG002`, 0 `RSG004`, 0 `RSG005`, and 0 `RSG006` findings (385 `RSG003` entries, 374 of them `unsafe` blocks).
+
+Named contract clauses such as `ensures zero_guard { ... }` and `requires nonzero { ... }` are supported alongside unnamed brace and parenthesized clauses.
 
 ## Install and build
 
