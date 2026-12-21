@@ -13,7 +13,7 @@ Rattle proves that an implementation satisfies its `requires` and `ensures` cont
 - Hiding uncontracted functions behind decoy modules, `#[cfg(any())]`, `#[path = ...]`, or bidirectional Unicode control characters.
 - Shipping hardcoded lookup tables or constant-return stubs.
 
-`rattle-specguard` runs locally on Windows, Linux, and macOS without needing Rattle's x86-64 Linux bootstrap. On a real scan of `codejunkie99/zerochrome` (183 `.rt`, `.antt`, and `BUILD.bazel` files, Windows x86-64 release build, 1,057 KB stripped binary), it finished in a median of 396.88 ms across 5 runs and reported 0 `RSG001`, 0 `RSG002`, 0 `RSG004`, 0 `RSG005`, and 0 `RSG006` findings (385 `RSG003` entries, 374 of them `unsafe` blocks).
+`rattle-specguard` runs locally on Windows, Linux, and macOS without needing Rattle's x86-64 Linux bootstrap. On a 183-file Rattle codebase (`.rt`, `.antt`, and `BUILD.bazel` files, Windows x86-64 release build, 1,057 KB stripped binary), a full static scan finishes in a median of 396.88 ms across 5 runs.
 
 Named contract clauses such as `ensures zero_guard { ... }` and `requires nonzero { ... }` are supported alongside unnamed brace and parenthesized clauses.
 
@@ -62,7 +62,7 @@ Generate single-site mutants inside `.rt` function bodies without touching `requ
 rattle-specguard mutate path/to/lib.rt --dry-run
 
 # Run a local or remote verifier command against each mutant
-rattle-specguard mutate path/to/lib.rt --cmd "rattle-anything gate"
+rattle-specguard mutate path/to/lib.rt --cmd "antt verify path/to/lib.rt"
 rattle-specguard mutate path/to/lib.rt --cmd "./verify.sh" --format json
 ```
 
