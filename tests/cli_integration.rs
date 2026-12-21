@@ -289,3 +289,43 @@ fn cli_scan_exit_codes_and_sarif_output() {
     let sarif: serde_json::Value = serde_json::from_slice(&cheat_out.stdout).expect("sarif json");
     assert_eq!(sarif["version"], "2.1.0");
 }
+
+#[test]
+fn parser_handles_named_requires_and_ensures_clauses() {
+    let base_rt = concat!(
+        "pub fn div_q16(a: i64, b: i64) -> i64\n",
+        "    requires nonzero { b != 0 }\n",
+        "    ensures zero_guard { b ≡ pos 0 → result ≡ pos 0 }\n",
+        "{\n",
+        "    (a * 65536) / b\n",
+        "}\n"
+    );
+    let funcs = parse_rt_functions(base_rt);
+    assert_eq!(funcs.len(), 1);
+    assert_eq!(funcs[0].requires.len(), 1);
+    assert_eq!(funcs[0].ensures.len(), 1);
+    assert_eq!(funcs[0].requires[0].text, "b != 0");
+    assert_eq!(funcs[0].ensures[0].text, "b ≡ pos 0 → result ≡ pos 0");
+    assert!(scan_content("named.rt", FileKind::Rt, base_rt).is_empty());
+
+    let vacuous_named = concat!(
+        "pub fn ok(x: u8) -> u8\n",
+        "    ensures trivial { true }\n",
+        "{\n",
+        "    x\n",
+        "}\n"
+    );
+    let v_findings = scan_content("vacuous_named.rt", FileKind::Rt, vacuous_named);
+    assert!(v_findings.iter().any(|f| f.rule_id == "RSG002"));
+
+    let head_rt = concat!(
+        "pub fn div_q16(a: i64, b: i64) -> i64\n",
+        "    requires nonzero { b != 0 }\n",
+        "{\n",
+        "    (a * 65536) / b\n",
+        "}\n"
+    );
+    let d_findings =
+        rattle_specguard::diff::diff_file_contents("named.rt", FileKind::Rt, base_rt, head_rt);
+    assert!(d_findings.iter().any(|f| f.rule_id == "RSG101"));
+}

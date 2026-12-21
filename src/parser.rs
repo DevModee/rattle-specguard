@@ -602,7 +602,16 @@ pub fn parse_rt_functions(src: &str) -> Vec<FunctionContract> {
                             if let Some((kw, after_kw)) = parse_word(&masked, cur)
                                 && (kw == "requires" || kw == "ensures")
                             {
-                                let open_pos = skip_ws(&masked, after_kw);
+                                let mut open_pos = skip_ws(&masked, after_kw);
+                                if let Some((_, after_label)) = parse_word(&masked, open_pos) {
+                                    let next_pos = skip_ws(&masked, after_label);
+                                    if matches!(
+                                        masked[next_pos..].chars().next(),
+                                        Some('{') | Some('(')
+                                    ) {
+                                        open_pos = next_pos;
+                                    }
+                                }
                                 if open_pos < masked.len() {
                                     let delim = masked[open_pos..].chars().next();
                                     let matched = match delim {
