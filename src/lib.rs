@@ -9,6 +9,8 @@ pub mod scanner;
 
 use cli::{Cli, Commands, DiffFormat, MutateFormat, ScanFormat};
 use filter::FilterOptions;
+use model::BaselineStatus;
+use mutate::MutationOptions;
 
 pub fn run(cli: Cli) -> Result<i32, String> {
     match cli.command {
@@ -120,22 +122,43 @@ pub fn run(cli: Cli) -> Result<i32, String> {
             file,
             cmd,
             dry_run,
+            reject_codes,
+            inconclusive_codes,
+            timeout_secs,
             format,
         } => {
-            let report = mutate::run_mutation(&file, cmd.as_deref(), dry_run)?;
+            let options = MutationOptions {
+                reject_codes,
+                inconclusive_codes,
+                timeout_secs,
+            };
+            let report =
+                mutate::run_mutation_with_options(&file, cmd.as_deref(), dry_run, &options)?;
             let output = match format {
                 MutateFormat::Text => report::format_mutation_text(&report),
                 MutateFormat::Json => report::format_mutation_json(&report),
+                MutateFormat::Sarif => report::format_mutation_sarif(&report),
             };
             print!("{output}");
             if !output.ends_with('\n') {
                 println!();
             }
-            Ok(if !report.dry_run && report.survived > 0 {
+            let exit_code = if report.dry_run {
+                0
+            } else if report
+                .baseline
+                .as_ref()
+                .is_some_and(|b| b.status == BaselineStatus::Failed)
+            {
+                2
+            } else if report.survived > 0 {
                 1
+            } else if report.inconclusive > 0 {
+                2
             } else {
                 0
-            })
+            };
+            Ok(exit_code)
         }
     }
 }

@@ -34,6 +34,7 @@ pub enum DiffFormat {
 pub enum MutateFormat {
     Text,
     Json,
+    Sarif,
 }
 
 #[derive(Debug, Subcommand)]
@@ -98,12 +99,21 @@ pub enum Commands {
     Mutate {
         /// Path to the .rt file to mutate.
         file: PathBuf,
-        /// Verification command to run per mutant (non-zero exit marks mutant killed).
+        /// Verification command to run per mutant.
         #[arg(long)]
         cmd: Option<String>,
         /// Preview mutants without modifying the file on disk (default when --cmd is omitted).
         #[arg(long)]
         dry_run: bool,
+        /// Exit code indicating proof or contract rejection (repeatable). When set, other non-zero codes are inconclusive.
+        #[arg(long = "reject-code")]
+        reject_codes: Vec<i32>,
+        /// Exit code indicating tool/environment error rather than contract rejection (repeatable).
+        #[arg(long = "inconclusive-code")]
+        inconclusive_codes: Vec<i32>,
+        /// Per-invocation verifier timeout in seconds (timed-out runs are inconclusive).
+        #[arg(long = "timeout-secs")]
+        timeout_secs: Option<u64>,
         /// Output format.
         #[arg(long, value_enum, default_value_t = MutateFormat::Text)]
         format: MutateFormat,

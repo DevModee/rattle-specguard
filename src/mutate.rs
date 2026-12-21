@@ -1,10 +1,22 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use crate::model::{Mutant, MutantOutcome, MutationReport, MutationResult};
+use crate::model::{
+    BaselineResult, BaselineStatus, CommandOutcome, Mutant, MutantOutcome, MutationReport,
+    MutationResult, VerifierPolicy, VerifierPolicyMode, VerifierVerdict,
+};
 use crate::parser::{line_number_at, line_text, mask_rt_non_code, parse_rt_functions};
 use crate::scanner::normalize_path;
+
+#[derive(Debug, Clone, Default)]
+pub struct MutationOptions {
+    pub reject_codes: Vec<i32>,
+    pub inconclusive_codes: Vec<i32>,
+    pub timeout_secs: Option<u64>,
+}
 
 #[derive(Debug, Clone)]
 struct EditSite {
@@ -79,12 +91,25 @@ pub fn run_mutation(
     cmd: Option<&str>,
     dry_run: bool,
 ) -> Result<MutationReport, String> {
+    run_mutation_with_options(file, cmd, dry_run, &MutationOptions::default())
+}
+
+pub fn run_mutation_with_options(
+    file: &Path,
+    cmd: Option<&str>,
+    dry_run: bool,
+    options: &MutationOptions,
+) -> Result<MutationReport, String> {
+    let verifier_policy = build_policy(options)?;
+    let timeout = verifier_policy.timeout_secs.map(Duration::from_secs);
+
     let original_bytes =
         fs::read(file).map_err(|e| format!("failed to read {}: {e}", file.display()))?;
     let src = String::from_utf8(original_bytes.clone())
         .map_err(|e| format!("file {} is not valid UTF-8: {e}", file.display()))?;
 
     let mutants = generate_mutants(&src);
+    let total_mutants = mutants.len();
     let display = normalize_path(file);
     let effective_dry_run = dry_run || cmd.is_none();
 
@@ -94,22 +119,59 @@ pub fn run_mutation(
             .map(|(mutant, _)| MutationResult {
                 mutant,
                 outcome: MutantOutcome::DryRun,
+                verdict: None,
                 exit_code: None,
+                command_outcome: None,
             })
             .collect::<Vec<_>>();
-        let total_mutants = results.len();
         return Ok(MutationReport {
             file: display,
             dry_run: true,
+            verifier_policy,
+            baseline: None,
             total_mutants,
+            evaluated_mutants: 0,
             killed: 0,
             survived: 0,
+            inconclusive: 0,
+            nonzero_exit_count: 0,
             contract_kill_score: None,
             results,
         });
     }
 
     let verifier = cmd.expect("cmd present when not dry_run");
+
+    // Check unmodified source before writing any mutant.
+    let baseline_outcome = run_shell_cmd(verifier, timeout);
+    let baseline_verdict = classify_outcome(&baseline_outcome, &verifier_policy);
+    if baseline_verdict != VerifierVerdict::Accepted {
+        return Ok(MutationReport {
+            file: display,
+            dry_run: false,
+            verifier_policy,
+            baseline: Some(BaselineResult {
+                status: BaselineStatus::Failed,
+                verdict: baseline_verdict,
+                command_outcome: baseline_outcome,
+            }),
+            total_mutants,
+            evaluated_mutants: 0,
+            killed: 0,
+            survived: 0,
+            inconclusive: 0,
+            nonzero_exit_count: 0,
+            contract_kill_score: None,
+            results: Vec::new(),
+        });
+    }
+
+    let baseline = Some(BaselineResult {
+        status: BaselineStatus::Passed,
+        verdict: baseline_verdict,
+        command_outcome: baseline_outcome,
+    });
+
     let _guard = FileRestoreGuard {
         path: file.to_path_buf(),
         original: original_bytes,
@@ -118,34 +180,52 @@ pub fn run_mutation(
     let mut results = Vec::new();
     let mut killed = 0usize;
     let mut survived = 0usize;
+    let mut inconclusive = 0usize;
+    let mut nonzero_exit_count = 0usize;
 
     for (mutant, mutated_src) in mutants {
         fs::write(file, mutated_src.as_bytes())
             .map_err(|e| format!("failed to write mutant to {}: {e}", file.display()))?;
 
-        let status = run_shell_cmd(verifier)?;
-        let exit_code = status.code();
-        let outcome = if status.success() {
-            survived += 1;
-            MutantOutcome::Survived
-        } else {
-            killed += 1;
-            MutantOutcome::Killed
+        let command_outcome = run_shell_cmd(verifier, timeout);
+        if !command_outcome.timed_out
+            && command_outcome.error.is_none()
+            && command_outcome.exit_code.is_some_and(|c| c != 0)
+        {
+            nonzero_exit_count += 1;
+        }
+        let verdict = classify_outcome(&command_outcome, &verifier_policy);
+        let outcome = match verdict {
+            VerifierVerdict::Rejected => {
+                killed += 1;
+                MutantOutcome::Killed
+            }
+            VerifierVerdict::Accepted => {
+                survived += 1;
+                MutantOutcome::Survived
+            }
+            VerifierVerdict::Inconclusive => {
+                inconclusive += 1;
+                MutantOutcome::Inconclusive
+            }
         };
 
         results.push(MutationResult {
             mutant,
             outcome,
-            exit_code,
+            verdict: Some(verdict),
+            exit_code: command_outcome.exit_code,
+            command_outcome: Some(command_outcome),
         });
     }
 
     // Restore explicitly before returning (Drop also guarantees restoration on early error/panic)
     drop(_guard);
 
-    let total_mutants = results.len();
-    let score = if total_mutants > 0 {
-        Some(killed as f64 / total_mutants as f64)
+    let evaluated_mutants = results.len();
+    let decided = killed + survived;
+    let score = if decided > 0 {
+        Some(killed as f64 / decided as f64)
     } else {
         None
     };
@@ -153,12 +233,91 @@ pub fn run_mutation(
     Ok(MutationReport {
         file: display,
         dry_run: false,
+        verifier_policy,
+        baseline,
         total_mutants,
+        evaluated_mutants,
         killed,
         survived,
+        inconclusive,
+        nonzero_exit_count,
         contract_kill_score: score,
         results,
     })
+}
+
+fn build_policy(options: &MutationOptions) -> Result<VerifierPolicy, String> {
+    if options.timeout_secs == Some(0) {
+        return Err("--timeout-secs must be greater than 0".to_string());
+    }
+    if options.reject_codes.contains(&0) {
+        return Err("--reject-code cannot include 0 (exit code 0 means accepted)".to_string());
+    }
+    if options.inconclusive_codes.contains(&0) {
+        return Err(
+            "--inconclusive-code cannot include 0 (exit code 0 means accepted)".to_string(),
+        );
+    }
+
+    let mut reject_codes = options.reject_codes.clone();
+    reject_codes.sort_unstable();
+    reject_codes.dedup();
+
+    let mut inconclusive_codes = options.inconclusive_codes.clone();
+    inconclusive_codes.sort_unstable();
+    inconclusive_codes.dedup();
+
+    for code in &reject_codes {
+        if inconclusive_codes.contains(code) {
+            return Err(format!(
+                "exit code {code} cannot be in both --reject-code and --inconclusive-code"
+            ));
+        }
+    }
+
+    let mode = if reject_codes.is_empty() {
+        VerifierPolicyMode::AnyNonzero
+    } else {
+        VerifierPolicyMode::ExplicitRejectCodes
+    };
+
+    Ok(VerifierPolicy {
+        mode,
+        reject_codes,
+        inconclusive_codes,
+        timeout_secs: options.timeout_secs,
+    })
+}
+
+pub fn classify_outcome(outcome: &CommandOutcome, policy: &VerifierPolicy) -> VerifierVerdict {
+    if outcome.timed_out || outcome.error.is_some() {
+        return VerifierVerdict::Inconclusive;
+    }
+    let Some(code) = outcome.exit_code else {
+        return VerifierVerdict::Inconclusive;
+    };
+    if code == 0 {
+        return VerifierVerdict::Accepted;
+    }
+    if policy.inconclusive_codes.contains(&code) {
+        return VerifierVerdict::Inconclusive;
+    }
+    match policy.mode {
+        VerifierPolicyMode::ExplicitRejectCodes => {
+            if policy.reject_codes.contains(&code) {
+                VerifierVerdict::Rejected
+            } else {
+                VerifierVerdict::Inconclusive
+            }
+        }
+        VerifierPolicyMode::AnyNonzero => {
+            if matches!(code, 126 | 127) {
+                VerifierVerdict::Inconclusive
+            } else {
+                VerifierVerdict::Rejected
+            }
+        }
+    }
 }
 
 fn collect_body_sites(
@@ -387,19 +546,126 @@ fn collect_body_sites(
     }
 }
 
+fn run_shell_cmd(cmd: &str, timeout: Option<Duration>) -> CommandOutcome {
+    let mut command = build_shell_command(cmd);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return CommandOutcome {
+                exit_code: None,
+                timed_out: false,
+                error: Some(format!("failed to spawn verifier: {e}")),
+            };
+        }
+    };
+
+    let status = match timeout {
+        None => match child.wait() {
+            Ok(status) => status,
+            Err(e) => {
+                return CommandOutcome {
+                    exit_code: None,
+                    timed_out: false,
+                    error: Some(format!("failed while waiting for verifier: {e}")),
+                };
+            }
+        },
+        Some(limit) => {
+            let deadline = Instant::now() + limit;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            terminate_child_tree(&mut child);
+                            return CommandOutcome {
+                                exit_code: None,
+                                timed_out: true,
+                                error: Some(format!(
+                                    "verifier timed out after {}s",
+                                    limit.as_secs()
+                                )),
+                            };
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => {
+                        terminate_child_tree(&mut child);
+                        return CommandOutcome {
+                            exit_code: None,
+                            timed_out: false,
+                            error: Some(format!("failed while polling verifier: {e}")),
+                        };
+                    }
+                }
+            }
+        }
+    };
+
+    if let Some(code) = status.code() {
+        CommandOutcome {
+            exit_code: Some(code),
+            timed_out: false,
+            error: None,
+        }
+    } else {
+        CommandOutcome {
+            exit_code: None,
+            timed_out: false,
+            error: Some(signal_error(&status)),
+        }
+    }
+}
+
 #[cfg(windows)]
-fn run_shell_cmd(cmd: &str) -> Result<std::process::ExitStatus, String> {
+fn build_shell_command(cmd: &str) -> Command {
     use std::os::windows::process::CommandExt;
-    Command::new("cmd")
-        .raw_arg(format!("/D /S /C \"{cmd}\""))
-        .status()
-        .map_err(|e| format!("failed to run verifier command: {e}"))
+    let mut command = Command::new("cmd");
+    command.raw_arg(format!("/D /S /C \"{cmd}\""));
+    command
 }
 
 #[cfg(not(windows))]
-fn run_shell_cmd(cmd: &str) -> Result<std::process::ExitStatus, String> {
-    Command::new("sh")
-        .args(["-c", cmd])
-        .status()
-        .map_err(|e| format!("failed to run verifier command: {e}"))
+fn build_shell_command(cmd: &str) -> Command {
+    let mut command = Command::new("sh");
+    command.args(["-c", cmd]);
+    command
+}
+
+#[cfg(windows)]
+fn terminate_child_tree(child: &mut std::process::Child) {
+    let pid = child.id().to_string();
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(windows))]
+fn terminate_child_tree(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn signal_error(status: &std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match status.signal() {
+        Some(sig) => format!("verifier terminated by signal {sig}"),
+        None => "verifier terminated without exit code".to_string(),
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_error(_status: &std::process::ExitStatus) -> String {
+    "verifier terminated without exit code".to_string()
 }

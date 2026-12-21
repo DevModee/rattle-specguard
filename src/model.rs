@@ -132,6 +132,30 @@ pub const RULES: &[RuleSpec] = &[
     },
 ];
 
+pub const MUTATION_RULES: &[RuleSpec] = &[
+    RuleSpec {
+        id: "RSG201",
+        name: "BaselineVerifierFailed",
+        default_severity: Severity::Critical,
+        short_description: "Verifier failed or was inconclusive on the unmodified source before mutation.",
+        remediation: "Fix the verifier command, toolchain setup, or failing source before running mutation testing.",
+    },
+    RuleSpec {
+        id: "RSG202",
+        name: "SurvivingMutant",
+        default_severity: Severity::High,
+        short_description: "Verifier accepted a mutated implementation body.",
+        remediation: "Strengthen the function's ensures postconditions or assertions so the behavioral change is rejected.",
+    },
+    RuleSpec {
+        id: "RSG203",
+        name: "InconclusiveMutant",
+        default_severity: Severity::Medium,
+        short_description: "Verifier timed out, errored, or returned an unclassified exit code on a mutant.",
+        remediation: "Inspect the raw command_outcome and adjust --reject-code, --inconclusive-code, or --timeout-secs.",
+    },
+];
+
 pub fn rule_spec(id: &str) -> Option<&'static RuleSpec> {
     RULES.iter().find(|r| r.id == id)
 }
@@ -165,28 +189,85 @@ pub struct Mutant {
     pub diff_preview: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MutantOutcome {
     DryRun,
     Killed,
     Survived,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerifierVerdict {
+    Accepted,
+    Rejected,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifierPolicyMode {
+    AnyNonzero,
+    ExplicitRejectCodes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifierPolicy {
+    pub mode: VerifierPolicyMode,
+    pub reject_codes: Vec<i32>,
+    pub inconclusive_codes: Vec<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOutcome {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BaselineStatus {
+    Passed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineResult {
+    pub status: BaselineStatus,
+    pub verdict: VerifierVerdict,
+    pub command_outcome: CommandOutcome,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MutationResult {
     pub mutant: Mutant,
     pub outcome: MutantOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<VerifierVerdict>,
     pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_outcome: Option<CommandOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MutationReport {
     pub file: String,
     pub dry_run: bool,
+    pub verifier_policy: VerifierPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineResult>,
     pub total_mutants: usize,
+    pub evaluated_mutants: usize,
     pub killed: usize,
     pub survived: usize,
+    pub inconclusive: usize,
+    pub nonzero_exit_count: usize,
     pub contract_kill_score: Option<f64>,
     pub results: Vec<MutationResult>,
 }
