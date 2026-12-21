@@ -26,6 +26,18 @@ inputs:
     description: "Optional output path for SARIF 2.1.0 report"
     required: false
     default: ""
+  ignore-rules:
+    description: "Comma-separated rule IDs to suppress (for example: RSG003,RSG006)"
+    required: false
+    default: ""
+  exclude:
+    description: "Comma-separated relative paths or glob patterns to exclude"
+    required: false
+    default: ""
+  baseline:
+    description: "Optional baseline JSON file path to suppress existing findings"
+    required: false
+    default: ""
 
 runs:
   using: "composite"
@@ -43,22 +55,43 @@ runs:
         RSG_PATH: "${{ inputs.path }}"
         RSG_FAIL_ON: "${{ inputs.fail-on }}"
         RSG_SARIF_FILE: "${{ inputs.sarif-file }}"
+        RSG_IGNORE_RULES: "${{ inputs.ignore-rules }}"
+        RSG_EXCLUDE: "${{ inputs.exclude }}"
+        RSG_BASELINE: "${{ inputs.baseline }}"
       run: |
         set +e
+        FILTER_ARGS=()
+        if [ -n "$RSG_IGNORE_RULES" ]; then
+          IFS=',' read -ra RULES <<< "$RSG_IGNORE_RULES"
+          for r in "${RULES[@]}"; do
+            r="$(echo "$r" | xargs)"
+            [ -n "$r" ] && FILTER_ARGS+=(--ignore-rule "$r")
+          done
+        fi
+        if [ -n "$RSG_EXCLUDE" ]; then
+          IFS=',' read -ra EXCLUDES <<< "$RSG_EXCLUDE"
+          for ex in "${EXCLUDES[@]}"; do
+            ex="$(echo "$ex" | xargs)"
+            [ -n "$ex" ] && FILTER_ARGS+=(--exclude "$ex")
+          done
+        fi
+        if [ -n "$RSG_BASELINE" ]; then
+          FILTER_ARGS+=(--baseline "$RSG_BASELINE")
+        fi
         if [ "$RSG_MODE" = "diff" ]; then
           if [ -n "$GITHUB_STEP_SUMMARY" ]; then
-            "$RSG_BIN" diff --base "$RSG_BASE" --format markdown --fail-on "$RSG_FAIL_ON" >> "$GITHUB_STEP_SUMMARY"
+            "$RSG_BIN" diff --base "$RSG_BASE" --format markdown --fail-on "$RSG_FAIL_ON" "${FILTER_ARGS[@]}" >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -n "$RSG_SARIF_FILE" ]; then
-            "$RSG_BIN" diff --base "$RSG_BASE" --format sarif --fail-on "$RSG_FAIL_ON" > "$RSG_SARIF_FILE"
+            "$RSG_BIN" diff --base "$RSG_BASE" --format sarif --fail-on "$RSG_FAIL_ON" "${FILTER_ARGS[@]}" > "$RSG_SARIF_FILE"
           fi
-          "$RSG_BIN" diff --base "$RSG_BASE" --format text --fail-on "$RSG_FAIL_ON"
+          "$RSG_BIN" diff --base "$RSG_BASE" --format text --fail-on "$RSG_FAIL_ON" "${FILTER_ARGS[@]}"
           EXIT_CODE=$?
         else
           if [ -n "$RSG_SARIF_FILE" ]; then
-            "$RSG_BIN" scan "$RSG_PATH" --format sarif --fail-on "$RSG_FAIL_ON" > "$RSG_SARIF_FILE"
+            "$RSG_BIN" scan "$RSG_PATH" --format sarif --fail-on "$RSG_FAIL_ON" "${FILTER_ARGS[@]}" > "$RSG_SARIF_FILE"
           fi
-          "$RSG_BIN" scan "$RSG_PATH" --format text --fail-on "$RSG_FAIL_ON"
+          "$RSG_BIN" scan "$RSG_PATH" --format text --fail-on "$RSG_FAIL_ON" "${FILTER_ARGS[@]}"
           EXIT_CODE=$?
         fi
         exit "$EXIT_CODE"
