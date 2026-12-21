@@ -360,10 +360,7 @@ fn check_rsg003_unchecked_and_decoys(
         let norm_line = normalized.lines().nth(line_idx).unwrap_or("").trim();
         let raw_line = escape_controls(&line_text(raw, line_idx + 1));
 
-        if contains_word(trimmed, "unsafe")
-            && !contains_word(trimmed, "fn")
-            && trimmed.contains('{')
-        {
+        if has_unsafe_block(trimmed) {
             findings.push(make_finding(
                 "RSG003",
                 file,
@@ -453,6 +450,34 @@ fn check_rsg003_unchecked_and_decoys(
             }
         }
     }
+}
+
+fn has_unsafe_block(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let needle = b"unsafe";
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let prev_ok = i == 0 || !is_word_byte(bytes[i - 1]);
+            let after = i + needle.len();
+            let next_ok = after < bytes.len() && !is_word_byte(bytes[after]);
+            if prev_ok && next_ok {
+                let mut j = after;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'{' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 fn check_rsg004_bazel_bypasses(file: &str, raw: &str, findings: &mut Vec<Finding>) {
