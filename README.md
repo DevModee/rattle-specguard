@@ -81,8 +81,21 @@ rattle-specguard mutate path/to/lib.rt --dry-run
 
 # Run a local or remote verifier command against each mutant
 rattle-specguard mutate path/to/lib.rt --cmd "antt verify path/to/lib.rt"
-rattle-specguard mutate path/to/lib.rt --cmd "./verify.sh" --format json
+
+# Require an explicit proof-rejection exit code and mark other non-zero exits inconclusive
+rattle-specguard mutate path/to/lib.rt --cmd "./verify.sh" --reject-code 10 --inconclusive-code 2 --timeout-secs 30 --format json
+
+# Emit SARIF 2.1.0 with baseline, surviving, and inconclusive diagnostics
+rattle-specguard mutate path/to/lib.rt --cmd "./verify.sh" --reject-code 10 --format sarif > mutate.sarif
 ```
+
+Before writing any mutant, `mutate` runs the verifier once on the unmodified source file:
+
+- If the baseline run does not return exit code `0`, mutation testing is skipped, no `contract_kill_score` is computed (`null` in JSON), raw `command_outcome` is preserved, and the CLI exits `2`.
+- By default (`any_nonzero` policy), exit `0` means `accepted` (mutant survived), exit `126`/`127`, timeouts, and spawn/signal errors mean `inconclusive`, and other non-zero exits mean `rejected` (mutant killed).
+- When one or more `--reject-code` values are provided (`explicit_reject_codes` policy), only those codes count as `rejected` (`killed`); all other non-zero exit codes count as `inconclusive`.
+- Raw exit codes, timeouts, and error strings are preserved in JSON and SARIF (`runs[0].properties` and result `properties`), alongside `nonzero_exit_count` so raw build failures stay distinct from `killed` counts.
+- `contract_kill_score` is computed as `killed / (killed + survived)` and is `null` when zero mutants reached an accepted or rejected verdict.
 
 Operators mutated in function bodies:
 
@@ -91,7 +104,7 @@ Operators mutated in function bodies:
 - Integer perturbations: `+1`, `-1`, `0`
 - Arithmetic flips: `+` <-> `-`
 
-Mutants where the verifier exits non-zero are **killed**. Mutants where the verifier exits zero **survived**, indicating the contract did not reject a behavioral change. The original file bytes are always restored via an RAII drop guard, even on command errors.
+The original file bytes are always restored via an RAII drop guard, even on command errors.
 
 ## GitHub Action
 
@@ -156,12 +169,15 @@ jobs:
 | `RSG103` | critical | diff | Newly introduced `RSG001`, `RSG004`, or `RSG005` finding not present in base |
 | `RSG104` | high | diff | Removed `assert!` check on an existing function |
 | `RSG105` | medium | diff | Function signature or return type changed alongside contract edits |
+| `RSG201` | critical | mutate SARIF | Verifier baseline failed or was inconclusive on unmodified source |
+| `RSG202` | high | mutate SARIF | Verifier accepted a mutated implementation body (surviving mutant) |
+| `RSG203` | medium | mutate SARIF | Verifier timed out, errored, or returned an unclassified exit code on a mutant |
 
 ## Exit codes
 
-- `0`: No findings at or above `--fail-on` (or `mutate --dry-run`, or zero surviving mutants).
+- `0`: No findings at or above `--fail-on`, `mutate --dry-run`, or live `mutate` with passing baseline, zero surviving mutants, and zero inconclusive mutants.
 - `1`: Findings at or above `--fail-on`, or one or more surviving mutants in live `mutate`.
-- `2`: Runtime error (invalid path, Git failure, or invalid UTF-8 input).
+- `2`: Runtime error (invalid path, Git failure, invalid UTF-8 input, or invalid flags), failed mutation baseline, or inconclusive mutants with no surviving mutants.
 
 ## Limitations
 
