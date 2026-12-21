@@ -19,7 +19,7 @@ Named contract clauses such as `ensures zero_guard { ... }` and `requires nonzer
 
 ## Install and build
 
-Requires Rust with Edition 2024 support.
+Requires Rust with Edition 2024 support (or download prebuilt archives and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/DevModee/rattle-specguard/releases) for Linux x86-64, Windows x86-64, and macOS ARM64).
 
 ```sh
 cargo build --release
@@ -41,6 +41,24 @@ Scan `.rt`, `.antt`, `BUILD`, and `BUILD.bazel` files recursively:
 rattle-specguard scan path/to/rattle-repo
 rattle-specguard scan fixtures/cheats --format json --fail-on medium
 rattle-specguard scan . --format sarif --fail-on high > specguard.sarif
+rattle-specguard scan . --ignore-rule RSG003 --exclude "stage0_std/"
+```
+
+### Configuration and baselines
+
+Drop a `.specguard.toml` file in the repository root (auto-loaded by `scan` and `diff`, or passed via `--config`):
+
+```toml
+ignore_rules = ["RSG003", "RSG006"]
+exclude = ["generated/", "vendor/**/*.rt"]
+baseline = ".specguard-baseline.json"
+```
+
+Adopt `rattle-specguard` incrementally on an existing repository by recording current findings once and failing CI only on new ones:
+
+```sh
+rattle-specguard scan . --write-baseline .specguard-baseline.json
+rattle-specguard scan . --baseline .specguard-baseline.json
 ```
 
 ### Contract diff
@@ -119,6 +137,9 @@ jobs:
 | `path` | `.` | Path to scan in `scan` mode |
 | `fail-on` | `high` | Minimum severity that fails CI (`low`, `medium`, `high`, `critical`) |
 | `sarif-file` | `""` | Optional file path for SARIF 2.1.0 output |
+| `ignore-rules` | `""` | Comma-separated rule IDs to suppress (for example `RSG003,RSG006`) |
+| `exclude` | `""` | Comma-separated relative paths or globs to exclude |
+| `baseline` | `""` | Optional baseline JSON file path to suppress existing findings |
 
 ## Rules
 
