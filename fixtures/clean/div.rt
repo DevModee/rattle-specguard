@@ -1,0 +1,7 @@
+pub fn div(x: u8, y: u8) -> u8
+    requires { y != 0 }
+    ensures { result <= x }
+{
+    assert!(y != 0);
+    x / y
+}

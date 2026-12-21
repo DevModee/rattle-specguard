@@ -1,0 +1,7 @@
+pub fn max(x: u8, y: u8) -> u8
+    ensures { result >= x }
+    ensures { result >= y }
+    ensures { result == x || result == y }
+{
+    if x < y { y } else { x }
+}
