@@ -1,0 +1,64 @@
+name: "rattle-specguard"
+description: "Audit Rattle and AnTT contracts for proof escapes, weakened diffs, and Trojan Source characters."
+author: "Matias Sanchez Gonzalez"
+branding:
+  icon: "shield"
+  color: "orange"
+
+inputs:
+  mode:
+    description: "Audit mode: diff or scan"
+    required: false
+    default: "diff"
+  base:
+    description: "Base git ref for diff mode"
+    required: false
+    default: "origin/main"
+  path:
+    description: "Path to scan in scan mode"
+    required: false
+    default: "."
+  fail-on:
+    description: "Minimum severity to fail CI (low, medium, high, critical)"
+    required: false
+    default: "high"
+  sarif-file:
+    description: "Optional output path for SARIF 2.1.0 report"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Build rattle-specguard
+      shell: bash
+      run: cargo build --release --manifest-path "${{ github.action_path }}/Cargo.toml"
+
+    - name: Run rattle-specguard
+      shell: bash
+      env:
+        RSG_BIN: "${{ github.action_path }}/target/release/rattle-specguard"
+        RSG_MODE: "${{ inputs.mode }}"
+        RSG_BASE: "${{ inputs.base }}"
+        RSG_PATH: "${{ inputs.path }}"
+        RSG_FAIL_ON: "${{ inputs.fail-on }}"
+        RSG_SARIF_FILE: "${{ inputs.sarif-file }}"
+      run: |
+        set +e
+        if [ "$RSG_MODE" = "diff" ]; then
+          if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+            "$RSG_BIN" diff --base "$RSG_BASE" --format markdown --fail-on "$RSG_FAIL_ON" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -n "$RSG_SARIF_FILE" ]; then
+            "$RSG_BIN" diff --base "$RSG_BASE" --format sarif --fail-on "$RSG_FAIL_ON" > "$RSG_SARIF_FILE"
+          fi
+          "$RSG_BIN" diff --base "$RSG_BASE" --format text --fail-on "$RSG_FAIL_ON"
+          EXIT_CODE=$?
+        else
+          if [ -n "$RSG_SARIF_FILE" ]; then
+            "$RSG_BIN" scan "$RSG_PATH" --format sarif --fail-on "$RSG_FAIL_ON" > "$RSG_SARIF_FILE"
+          fi
+          "$RSG_BIN" scan "$RSG_PATH" --format text --fail-on "$RSG_FAIL_ON"
+          EXIT_CODE=$?
+        fi
+        exit "$EXIT_CODE"

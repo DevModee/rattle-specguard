@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Self-test clean fixtures
+        run: cargo run -- scan fixtures/clean --fail-on low
+
+      - name: Self-test cheat fixtures
+        run: |
+          set +e
+          cargo run -- scan fixtures/cheats --fail-on high
+          CODE=$?
+          test "$CODE" -eq 1
